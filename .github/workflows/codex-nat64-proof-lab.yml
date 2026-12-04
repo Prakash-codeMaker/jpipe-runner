@@ -193,6 +193,11 @@ jobs:
           from pathlib import Path
           p = Path("connect_policy.rs")
           s = p.read_text()
+          s = s.replace(
+              "    use std::net::Ipv4Addr;\n",
+              "    use std::net::Ipv4Addr;\n    use std::time::Duration;\n",
+              1,
+          )
           marker = "\n}\n"
           i = s.rfind(marker)
           assert i > 0
@@ -250,7 +255,7 @@ jobs:
                   let mut stream = connector.connect(translated_addr).await
                       .expect("production final connector accepts the RFC8215 destination");
                   stream.write_all(
-                      b"GET / HTTP/1.1\\r\\nHost: nat64-lab.test\\r\\nConnection: close\\r\\n\\r\\n"
+                      b"GET / HTTP/1.1\r\nHost: nat64-lab.test\r\nConnection: close\r\n\r\n"
                   ).await.unwrap();
                   let mut response = Vec::new();
                   tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
@@ -258,6 +263,7 @@ jobs:
                   let response = String::from_utf8_lossy(&response);
                   assert!(response.contains("NAT64_PACKET_TRANSLATION_REACHED"), "{response}");
               }
+          '''
           p.write_text(s[:i] + "\n" + tests + s[i:])
           PY
           python3 - <<'PY'
@@ -284,7 +290,7 @@ jobs:
                   let proxy_task = tokio::spawn(run_http_proxy_with_std_listener(
                       state, listener, None, None, lifecycle.guard()));
                   let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-                  let request = b"CONNECT nat64-lab.test:18080 HTTP/1.1\\r\\nHost: nat64-lab.test:18080\\r\\n\\r\\n";
+                  let request = b"CONNECT nat64-lab.test:18080 HTTP/1.1\r\nHost: nat64-lab.test:18080\r\n\r\n";
                   client.write_all(request).await.unwrap();
                   let head = timeout(Duration::from_secs(8), async {
                       let mut head = Vec::new();
@@ -292,7 +298,7 @@ jobs:
                           let mut byte = [0u8; 1];
                           client.read_exact(&mut byte).await.unwrap();
                           head.push(byte[0]);
-                          if head.ends_with(b"\\r\\n\\r\\n") { break; }
+                          if head.ends_with(b"\r\n\r\n") { break; }
                           assert!(head.len() < 8192, "proxy response headers too large");
                       }
                       head
@@ -303,7 +309,7 @@ jobs:
                   // CONNECT has passed the real DNS preflight. The upstream is the RFC8215
                   // IPv6 address from /etc/hosts, and TAYGA translates packets to the private IPv4 service.
                   client.write_all(
-                      b"GET / HTTP/1.1\\r\\nHost: nat64-lab.test\\r\\nConnection: close\\r\\n\\r\\n"
+                      b"GET / HTTP/1.1\r\nHost: nat64-lab.test\r\nConnection: close\r\n\r\n"
                   ).await.unwrap();
                   let mut response = Vec::new();
                   timeout(Duration::from_secs(10), client.read_to_end(&mut response))
@@ -313,6 +319,7 @@ jobs:
                   drop(client);
                   proxy_task.abort();
               }
+          '''
           p.write_text(s[:i] + "\n" + test + s[i:])
           PY
 
