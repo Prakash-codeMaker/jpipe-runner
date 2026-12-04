@@ -640,15 +640,20 @@ jobs:
           "nat64-lab.test" = "allow"
           TOML
 
+          cd /tmp/nat64-cli-work
+          set +e
           CODEX_HOME=/tmp/nat64-cli-home OPENAI_API_KEY=dummy \
             "$CLI_BIN" exec --skip-git-repo-check \
             -c 'openai_base_url="http://127.0.0.1:43129/v1"' \
-            -C /tmp/nat64-cli-work \
             "Fetch the isolated NAT64 test endpoint." \
             >/tmp/nat64-cli-stdout.txt 2>/tmp/nat64-cli-stderr.txt
+          CLI_STATUS=$?
+          set -e
 
-          cat /tmp/nat64-cli-stdout.txt
-          cat /tmp/nat64-cli-stderr.txt
+          echo "codex exec exit code: $CLI_STATUS"
+          cat /tmp/nat64-cli-stdout.txt || true
+          cat /tmp/nat64-cli-stderr.txt || true
+          test "$CLI_STATUS" -eq 0
           test -s /tmp/nat64-cli-tool-output.txt
           grep -F NAT64_PACKET_TRANSLATION_REACHED /tmp/nat64-cli-tool-output.txt
           echo "CODEX_EXEC_MANAGED_NAT64_E2E=PASS" >> "$GITHUB_STEP_SUMMARY"
