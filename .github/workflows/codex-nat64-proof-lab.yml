@@ -325,7 +325,7 @@ jobs:
 
           python3 - <<'PY'
           from pathlib import Path
-          p = Path("core/tests/suite/cli_stream.rs")
+          p = Path("../../core/tests/suite/cli_stream.rs")
           s = p.read_text()
           test = r'''
           #[cfg_attr(windows, ignore = "local NAT64 proof requires Linux TUN routing")]
@@ -336,7 +336,7 @@ jobs:
               let server = responses::start_sse_server().await;
               let call_id = "nat64-cli-exec-call";
               let command = serde_json::json!({
-                  "cmd": "set -eu; proxy=\\"\${HTTP_PROXY:-\${http_proxy:-}}\\"; test -n \\"$proxy\\"; curl --fail --silent --show-error --proxy \\"$proxy\\" --noproxy '' --connect-timeout 5 --max-time 10 http://nat64-lab.test:18080/"
+                  "cmd": "set -eu; proxy=\"${HTTP_PROXY:-${http_proxy:-}}\"; test -n \"$proxy\"; curl --fail --silent --show-error --proxy \"$proxy\" --connect-timeout 5 --max-time 10 http://nat64-lab.test:18080/"
               });
               let response_mock = responses::mount_sse_sequence(
                   &server,
@@ -378,7 +378,7 @@ jobs:
               cmd.arg("exec")
                   .arg("--skip-git-repo-check")
                   .arg("-c")
-                  .arg(format!("openai_base_url=\\"{}/v1\\"", server.uri()))
+                  .arg(format!("openai_base_url=\"{}/v1\"", server.uri()))
                   .current_dir(cwd.path())
                   .arg("Fetch the isolated NAT64 test endpoint.");
               cmd.env("CODEX_HOME", home.path())
@@ -401,7 +401,7 @@ jobs:
               );
           }
           '''
-          p.write_text(s + "\\n" + test)
+          p.write_text(s + "\n" + test)
           PY
 
       - name: Run complete codex-network-proxy unit suite
