@@ -39,7 +39,7 @@ jobs:
             echo "TUN_CREATE=UNAVAILABLE" >> "$GITHUB_STEP_SUMMARY"
           fi
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y             tayga iproute2 curl python3 build-essential pkg-config libssl-dev             ca-certificates git
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y             iproute2 curl python3 build-essential pkg-config libssl-dev             ca-certificates git
 
       - name: Try packet-level RFC 6052 NAT64 with TAYGA
         shell: bash
@@ -63,23 +63,27 @@ jobs:
           BACKEND_PID=$!
           sleep 1
           if [ "${TUN_AVAILABLE:-false}" = "true" ]; then
+            git clone --depth 1 https://github.com/apalrd/tayga.git /tmp/tayga-src
+            make -C /tmp/tayga-src
+            TAYGA_BIN=/tmp/tayga-src/tayga
+            "$TAYGA_BIN" --version || true
             sudo mkdir -p /run/tayga
             cat >/tmp/tayga.conf <<'EOF'
           tun-device nat64
           ipv4-addr 192.0.2.1
           prefix 64:ff9b:1::/48
-          dynamic-pool 192.0.2.0/24
+          dynamic-pool 192.0.2.16/28
           data-dir /run/tayga
           EOF
-            if sudo tayga --mktun -c /tmp/tayga.conf; then
+            if sudo "$TAYGA_BIN" --mktun -c /tmp/tayga.conf; then
               sudo ip link set nat64 up
               sudo ip address replace 192.0.2.1/32 dev nat64
               sudo ip -6 address replace 64:ff9b:1::1/128 dev nat64
-              sudo ip route replace 192.0.2.0/24 dev nat64
+              sudo ip route replace 192.0.2.16/28 dev nat64
               sudo ip -6 route replace 64:ff9b:1::/48 dev nat64
               sudo sysctl -w net.ipv4.ip_forward=1
               sudo sysctl -w net.ipv6.conf.all.forwarding=1
-              sudo tayga -c /tmp/tayga.conf -d >/tmp/tayga.log 2>&1 &
+              sudo "$TAYGA_BIN" -c /tmp/tayga.conf -d >/tmp/tayga.log 2>&1 &
               TAYGA_PID=$!
               sleep 2
               if curl -g -6 --noproxy '*' --connect-timeout 3 --max-time 8                 "http://[64:ff9b:1:ae6:0:700::]:18080/"; then
@@ -192,7 +196,7 @@ jobs:
                   let target_addr = listener.local_addr().unwrap();
                   let mut config = NetworkProxyConfig::default();
                   config.set_allowed_domains(vec!["direct-lab.test".to_string()]);
-                  let connector = TargetCheckedStreamConnector::new(Arc::new(network_proxy_state_for_policy(config)));
+                  let connector = TargetCheckedTcpConnector::new(Arc::new(network_proxy_state_for_policy(config)));
                   let request = rama_tcp::client::Request::new(HostWithPort::new(
                       Host::Name("direct-lab.test".parse().unwrap()), target_addr.port()));
                   let error = Service::serve(&connector, request).await.unwrap_err();
