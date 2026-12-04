@@ -103,14 +103,14 @@ jobs:
               fi
               sudo kill "$TCPDUMP_PID" 2>/dev/null || true
               cat /tmp/nat64-tcpdump.log || true
-              sudo kill "$TAYGA_PID" 2>/dev/null || true
+              echo "TAYGA kept available for the packet-level Codex integration stage."
             else
               echo "PACKET_LEVEL_TAYGA=FAILED_TO_CREATE_TAYGA_TUN" >> "$GITHUB_STEP_SUMMARY"
             fi
           else
             echo "PACKET_LEVEL_TAYGA=SKIPPED_NO_TUN_CAPABILITY" >> "$GITHUB_STEP_SUMMARY"
           fi
-          kill "$BACKEND_PID" 2>/dev/null || true
+          echo "Private IPv4 backend kept available for the packet-level Codex integration stage."
 
       - name: Install Rust and prepare isolated Codex source
         shell: bash
@@ -140,7 +140,7 @@ jobs:
           print("Removed only unrelated v8-poc workspace member and v8 patch.")
           PY
           sudo ip address replace 10.230.0.7/32 dev lo
-          sudo ip -6 address replace 64:ff9b:1:ae6:0:700::/128 dev lo
+          # Do not install a local /128: the RFC8215 /48 must route through TAYGA.
           sudo sed -i '/direct-lab\.test/d;/nat64-lab\.test/d' /etc/hosts
           printf '10.230.0.7 direct-lab.test\n64:ff9b:1:ae6:0:700:: nat64-lab.test\n' | sudo tee -a /etc/hosts
           getent ahosts direct-lab.test
@@ -198,60 +198,66 @@ jobs:
           assert i > 0
           tests = r'''
               #[tokio::test]
-              async fn direct_private_ipv4_backend_is_rejected_with_local_binding_disabled() {
+              async fn direct_private_ipv4_backend_is_rejected_by_final_stream_connector() {
                   let private_ip: Ipv4Addr = "10.230.0.7".parse().unwrap();
                   let listener = TcpListener::bind((private_ip, 0)).await.unwrap();
                   let target_addr = listener.local_addr().unwrap();
-                  let mut config = NetworkProxyConfig::default();
+                  let mut config = NetworkProxyConfig {
+                      allow_local_binding: Some(false),
+                      ..NetworkProxyConfig::default()
+                  };
                   config.set_allowed_domains(vec!["direct-lab.test".to_string()]);
-                  let connector = TargetCheckedTcpConnector::new(Arc::new(network_proxy_state_for_policy(config)));
-                  let request = rama_tcp::client::Request::new(HostWithPort::new(
-                      Host::Name("direct-lab.test".parse().unwrap()), target_addr.port()));
-                  let error = Service::serve(&connector, request).await.unwrap_err();
-                  assert!(ResolvedTargetsDenied::caused(error.as_ref()), "unexpected connector error: {error:?}");
+                  let state = Arc::new(network_proxy_state_for_policy(config));
+                  let target = HostWithPort::new(
+                      Host::Name("direct-lab.test".parse().unwrap()), target_addr.port());
+                  let attempts = Arc::new(AtomicU8::new(0));
+                  let connector = TargetCheckedStreamConnector {
+                      state,
+                      authorization: HostAuthorization::RequireAllowlist,
+                      attempts: attempts.clone(),
+                      target,
+                  };
+                  let error = connector.connect(target_addr).await.unwrap_err();
+                  let io_error = error.downcast_ref::<std::io::Error>()
+                      .expect("final connector should return an I/O policy rejection");
+                  assert_eq!(io_error.kind(), std::io::ErrorKind::PermissionDenied);
+                  assert!(io_error.to_string().contains("network target rejected by policy"));
+                  assert_eq!(attempts.load(Ordering::Relaxed) & BLOCKED, BLOCKED);
+                  assert_eq!(attempts.load(Ordering::Relaxed) & DIALED, 0);
               }
 
               #[tokio::test]
-              async fn local_use_nat64_prefix_can_reach_private_backend_through_tcp_relay() {
+              async fn local_use_nat64_prefix_reaches_private_backend_through_packet_translator() {
                   use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                  let private_ip: Ipv4Addr = "10.230.0.7".parse().unwrap();
-                  let translated_ip: std::net::Ipv6Addr = "64:ff9b:1:ae6:0:700::".parse().unwrap();
-                  let backend_listener = TcpListener::bind((private_ip, 0)).await.unwrap();
-                  let backend_addr = backend_listener.local_addr().unwrap();
-                  let backend = tokio::spawn(async move {
-                      let (mut stream, _) = backend_listener.accept().await.unwrap();
-                      let mut request = [0u8; 4];
-                      stream.read_exact(&mut request).await.unwrap();
-                      assert_eq!(&request, b"PING");
-                      stream.write_all(b"PRIVATE_BACKEND_REACHED").await.unwrap();
-                  });
-                  let translator_listener = TcpListener::bind((translated_ip, 0)).await.unwrap();
-                  let translated_addr = translator_listener.local_addr().unwrap();
-                  let translator = tokio::spawn(async move {
-                      let (mut incoming, _) = translator_listener.accept().await.unwrap();
-                      let mut backend = tokio::net::TcpStream::connect(backend_addr).await.unwrap();
-                      tokio::io::copy_bidirectional(&mut incoming, &mut backend).await.unwrap();
-                  });
-                  let mut config = NetworkProxyConfig::default();
+                  let mut config = NetworkProxyConfig {
+                      enabled: true,
+                      allow_local_binding: Some(false),
+                      allow_upstream_proxy: false,
+                      ..NetworkProxyConfig::default()
+                  };
                   config.set_allowed_domains(vec!["nat64-lab.test".to_string()]);
                   let state = Arc::new(network_proxy_state_for_policy(config));
                   let target = HostWithPort::new(
-                      Host::Name("nat64-lab.test".parse().unwrap()), translated_addr.port());
+                      Host::Name("nat64-lab.test".parse().unwrap()), 18080);
                   let connector = TargetCheckedStreamConnector {
-                      state, authorization: HostAuthorization::RequireAllowlist,
-                      attempts: Arc::new(AtomicU8::new(0)), target,
+                      state,
+                      authorization: HostAuthorization::RequireAllowlist,
+                      attempts: Arc::new(AtomicU8::new(0)),
+                      target,
                   };
+                  let translated_addr: SocketAddr =
+                      "[64:ff9b:1:ae6:0:700::]:18080".parse().unwrap();
                   let mut stream = connector.connect(translated_addr).await
-                      .expect("production connector accepts the RFC 8215 address");
-                  stream.write_all(b"PING").await.unwrap();
-                  let mut response = vec![0u8; b"PRIVATE_BACKEND_REACHED".len()];
-                  stream.read_exact(&mut response).await.unwrap();
-                  assert_eq!(&response, b"PRIVATE_BACKEND_REACHED");
-                  drop(stream);
-                  backend.await.unwrap();
-                  translator.await.unwrap();
+                      .expect("production final connector accepts the RFC8215 destination");
+                  stream.write_all(
+                      b"GET / HTTP/1.1\\r\\nHost: nat64-lab.test\\r\\nConnection: close\\r\\n\\r\\n"
+                  ).await.unwrap();
+                  let mut response = Vec::new();
+                  tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+                      .await.expect("translated private backend response timed out").unwrap();
+                  let response = String::from_utf8_lossy(&response);
+                  assert!(response.contains("NAT64_PACKET_TRANSLATION_REACHED"), "{response}");
               }
-          '''
           p.write_text(s[:i] + "\n" + tests + s[i:])
           PY
           python3 - <<'PY'
@@ -261,26 +267,11 @@ jobs:
           i = s.rfind("\n}")
           assert i > 0
           test = r'''
-              #[tokio::test]
-              async fn real_http_connect_handler_reaches_private_backend_via_local_prefix_tcp_relay() {
-                  let private_ip: Ipv4Addr = "10.230.0.7".parse().unwrap();
-                  let nat64_ip: std::net::Ipv6Addr = "64:ff9b:1:ae6:0:700::".parse().unwrap();
-                  let backend_listener = TokioTcpListener::bind((private_ip, 0)).await.unwrap();
-                  let backend_addr = backend_listener.local_addr().unwrap();
-                  let target_task = tokio::spawn(async move {
-                      let (mut target, _) = backend_listener.accept().await.unwrap();
-                      let mut request = [0u8; 4];
-                      target.read_exact(&mut request).await.unwrap();
-                      assert_eq!(&request, b"PING");
-                      target.write_all(b"HTTP_PROXY_PRIVATE_BACKEND_REACHED").await.unwrap();
-                  });
-                  let relay_listener = TokioTcpListener::bind((nat64_ip, backend_addr.port())).await.unwrap();
-                  let relay_task = tokio::spawn(async move {
-                      let (mut incoming, _) = relay_listener.accept().await.unwrap();
-                      let mut backend = tokio::net::TcpStream::connect(backend_addr).await.unwrap();
-                      tokio::io::copy_bidirectional(&mut incoming, &mut backend).await.unwrap();
-                  });
+              #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+              async fn real_http_connect_proxy_dns_and_nat64_reach_private_ipv4_backend() {
                   let mut config = NetworkProxyConfig {
+                      enabled: true,
+                      mode: NetworkMode::Full,
                       allow_local_binding: Some(false),
                       allow_upstream_proxy: false,
                       ..NetworkProxyConfig::default()
@@ -293,34 +284,35 @@ jobs:
                   let proxy_task = tokio::spawn(run_http_proxy_with_std_listener(
                       state, listener, None, None, lifecycle.guard()));
                   let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
-                  let request = format!(
-                      "CONNECT nat64-lab.test:{} HTTP/1.1\r\nHost: nat64-lab.test:{}\r\n\r\n",
-                      backend_addr.port(), backend_addr.port());
-                  client.write_all(request.as_bytes()).await.unwrap();
+                  let request = b"CONNECT nat64-lab.test:18080 HTTP/1.1\\r\\nHost: nat64-lab.test:18080\\r\\n\\r\\n";
+                  client.write_all(request).await.unwrap();
                   let head = timeout(Duration::from_secs(8), async {
                       let mut head = Vec::new();
                       loop {
                           let mut byte = [0u8; 1];
                           client.read_exact(&mut byte).await.unwrap();
                           head.push(byte[0]);
-                          if head.ends_with(b"\r\n\r\n") { break; }
+                          if head.ends_with(b"\\r\\n\\r\\n") { break; }
                           assert!(head.len() < 8192, "proxy response headers too large");
                       }
                       head
-                  }).await.expect("proxy response timed out");
+                  }).await.expect("proxy CONNECT response timed out");
                   let head = String::from_utf8_lossy(&head);
                   assert!(head.starts_with("HTTP/1.1 200"), "unexpected proxy response: {head}");
-                  client.write_all(b"PING").await.unwrap();
-                  let mut response = vec![0u8; b"HTTP_PROXY_PRIVATE_BACKEND_REACHED".len()];
-                  timeout(Duration::from_secs(8), client.read_exact(&mut response))
-                      .await.expect("tunnel response timed out").unwrap();
-                  assert_eq!(&response, b"HTTP_PROXY_PRIVATE_BACKEND_REACHED");
+
+                  // CONNECT has passed the real DNS preflight. The upstream is the RFC8215
+                  // IPv6 address from /etc/hosts, and TAYGA translates packets to the private IPv4 service.
+                  client.write_all(
+                      b"GET / HTTP/1.1\\r\\nHost: nat64-lab.test\\r\\nConnection: close\\r\\n\\r\\n"
+                  ).await.unwrap();
+                  let mut response = Vec::new();
+                  timeout(Duration::from_secs(10), client.read_to_end(&mut response))
+                      .await.expect("CONNECT tunnel response timed out").unwrap();
+                  let response = String::from_utf8_lossy(&response);
+                  assert!(response.contains("NAT64_PACKET_TRANSLATION_REACHED"), "{response}");
                   drop(client);
                   proxy_task.abort();
-                  relay_task.await.unwrap();
-                  target_task.await.unwrap();
               }
-          '''
           p.write_text(s[:i] + "\n" + test + s[i:])
           PY
 
@@ -330,6 +322,19 @@ jobs:
           set -euxo pipefail
           source "$HOME/.cargo/env"
           cd /tmp/codex/codex-rs
+          sudo ip address replace 10.230.0.7/32 dev lo
+          sudo ip -6 route replace 64:ff9b:1::/48 dev nat64
+          sudo ip route replace 192.0.2.16/28 dev nat64
+          sudo sysctl -w net.ipv4.ip_forward=1
+          sudo sysctl -w net.ipv6.conf.all.forwarding=1
+          if ! pgrep -x tayga >/dev/null 2>&1; then
+            sudo nohup /tmp/tayga-src/tayga -c /tmp/tayga.conf -d >/tmp/tayga-test.log 2>&1 </dev/null &
+          fi
+          if ! sudo ss -ltn | grep -q ':18080'; then
+            nohup python3 /tmp/private_backend.py >/tmp/private-backend-test.log 2>&1 </dev/null &
+          fi
+          sleep 2
+          curl -g -6 --interface 2001:db8::2 --noproxy '*' --connect-timeout 3 --max-time 8             "http://[64:ff9b:1:ae6:0:700::]:18080/" | grep -F NAT64_PACKET_TRANSLATION_REACHED
           CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2             cargo test -p codex-network-proxy --lib --no-fail-fast
 
       - name: Install and smoke-test the exact Codex CLI release asset
