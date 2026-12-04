@@ -465,9 +465,9 @@ jobs:
             "http://[64:ff9b:1:ae6:0:700::]:18080/" | grep -F NAT64_PACKET_TRANSLATION_REACHED
 
           CLI_BIN="$(find /tmp/codex-cli -maxdepth 3 -type f -name 'codex-x86_64-unknown-linux-musl' | head -1)"
+          test -n "$CLI_BIN"
           mkdir -p /home/runner/.codex-nat64 /tmp/nat64-cli-work
           chmod +x "$CLI_BIN"
-          mkdir -p /tmp/nat64-cli-home /tmp/nat64-cli-work
 
           cat >/tmp/mock_responses_api.py <<'PY'
           import gzip
@@ -562,7 +562,9 @@ jobs:
                   if Handler.response_count == 1:
                       command = {
                           "cmd": (
-                              'set -eu; test -n "$HTTP_PROXY"; '
+                              'set -eu; test "$CODEX_NETWORK_PROXY_ACTIVE" = "1"; '
+                              'test "$CODEX_NETWORK_ALLOW_LOCAL_BINDING" = "0"; '
+                              'test -n "$HTTP_PROXY"; '
                               'curl --fail --silent --show-error --proxy "$HTTP_PROXY" '
                               '--noproxy "" --connect-timeout 5 --max-time 10 '
                               "http://nat64-lab.test:18080/"
@@ -624,7 +626,7 @@ jobs:
           done
           curl --silent --fail http://127.0.0.1:43129/healthz
 
-          cat >/tmp/nat64-cli-home/config.toml <<'TOML'
+          cat >/home/runner/.codex-nat64/config.toml <<'TOML'
           model = "gpt-5.5"
           default_permissions = "workspace"
           approval_policy = "never"
@@ -644,7 +646,7 @@ jobs:
 
           cd /tmp/nat64-cli-work
           set +e
-          CODEX_HOME=/tmp/nat64-cli-home OPENAI_API_KEY=dummy \
+          CODEX_HOME=/home/runner/.codex-nat64 OPENAI_API_KEY=dummy \
             "$CLI_BIN" exec --skip-git-repo-check \
             -c 'openai_base_url="http://127.0.0.1:43129/v1"' \
             "Fetch the isolated NAT64 test endpoint." \
