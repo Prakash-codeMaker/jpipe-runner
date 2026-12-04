@@ -441,12 +441,12 @@ jobs:
           echo "CODEX_CLI_BINARY=PASS; codex exec help parsed. Authenticated model execution deliberately not attempted without an authorized credential." >> "$GITHUB_STEP_SUMMARY"
 
 
-      - name: Run full codex exec CLI managed NAT64 integration test
+      - name: Run full codex exec CLI through managed NAT64 proxy (local mock API)
         shell: bash
         run: |
           set -euxo pipefail
-          source "$HOME/.cargo/env"
-          cd /tmp/codex/codex-rs
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd
           sudo ip address replace 10.230.0.7/32 dev lo
           sudo ip -6 route replace 64:ff9b:1::/48 dev nat64 src 2001:db8::2
           sudo ip route replace 192.0.2.16/28 dev nat64
@@ -461,10 +461,194 @@ jobs:
           sleep 2
           curl -g -6 --interface 2001:db8::2 --noproxy '*' --connect-timeout 3 --max-time 8 \
             "http://[64:ff9b:1:ae6:0:700::]:18080/" | grep -F NAT64_PACKET_TRANSLATION_REACHED
-          CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2 \
-            cargo build -p codex-cli --bin codex
-          CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2 \
-            cargo test -p codex-core --test all \
-            suite::cli_stream::codex_exec_cli_uses_managed_network_proxy_for_nat64_private_target \
-            -- --exact --nocapture
+
+          CLI_BIN="$(find /tmp/codex-cli -maxdepth 3 -type f -name 'codex-x86_64-unknown-linux-musl' | head -1)"
+          test -n "$CLI_BIN"
+          chmod +x "$CLI_BIN"
+          mkdir -p /tmp/nat64-cli-home /tmp/nat64-cli-work
+
+          cat >/tmp/mock_responses_api.py <<'PY'
+          import gzip
+          import json
+          import subprocess
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+
+          CALL_ID = "nat64-cli-exec-call"
+          OUTPUT_FILE = Path("/tmp/nat64-cli-tool-output.txt")
+          REQUEST_FILE = Path("/tmp/nat64-cli-second-request.json")
+
+          def ev_created(resp_id):
+              return {"type": "response.created", "response": {"id": resp_id}}
+
+          def ev_completed(resp_id):
+              return {
+                  "type": "response.completed",
+                  "response": {
+                      "id": resp_id,
+                      "usage": {
+                          "input_tokens": 0,
+                          "input_tokens_details": None,
+                          "output_tokens": 0,
+                          "output_tokens_details": None,
+                          "total_tokens": 0,
+                      },
+                  },
+              }
+
+          def encode_sse(events):
+              chunks = []
+              for event in events:
+                  chunks.append("event: " + event["type"] + "\n")
+                  chunks.append("data: " + json.dumps(event, separators=(",", ":")) + "\n\n")
+              return "".join(chunks).encode("utf-8")
+
+          class Handler(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              response_count = 0
+
+              def log_message(self, *_args):
+                  pass
+
+              def send_body(self, status, content_type, body):
+                  self.send_response(status)
+                  self.send_header("Content-Type", content_type)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.send_header("Connection", "close")
+                  self.end_headers()
+                  self.wfile.write(body)
+                  self.close_connection = True
+
+              def do_GET(self):
+                  if self.path == "/healthz":
+                      self.send_body(200, "text/plain", b"ok")
+                      return
+                  if self.path.endswith("/models"):
+                      body = json.dumps({
+                          "object": "list",
+                          "data": [{
+                              "id": "gpt-5.5",
+                              "object": "model",
+                              "created": 0,
+                              "owned_by": "openai",
+                          }],
+                      }).encode("utf-8")
+                      self.send_body(200, "application/json", body)
+                      return
+                  self.send_body(404, "text/plain", b"not found")
+
+              def do_POST(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  raw = self.rfile.read(length)
+                  encoding = self.headers.get("Content-Encoding", "").lower()
+                  if "zstd" in encoding:
+                      raw = subprocess.run(
+                          ["zstd", "-d", "-c"],
+                          input=raw,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,
+                          check=True,
+                      ).stdout
+                  elif "gzip" in encoding:
+                      raw = gzip.decompress(raw)
+                  body = json.loads(raw.decode("utf-8"))
+                  if not self.path.endswith("/responses"):
+                      self.send_body(404, "text/plain", b"not found")
+                      return
+
+                  Handler.response_count += 1
+                  if Handler.response_count == 1:
+                      command = {
+                          "cmd": (
+                              'set -eu; test -n "$HTTP_PROXY"; '
+                              'curl --fail --silent --show-error --proxy "$HTTP_PROXY" '
+                              '--noproxy "" --connect-timeout 5 --max-time 10 '
+                              "http://nat64-lab.test:18080/"
+                          )
+                      }
+                      events = [
+                          ev_created("nat64-cli-resp-1"),
+                          {
+                              "type": "response.output_item.done",
+                              "item": {
+                                  "type": "function_call",
+                                  "call_id": CALL_ID,
+                                  "name": "exec_command",
+                                  "arguments": json.dumps(command),
+                              },
+                          },
+                          ev_completed("nat64-cli-resp-1"),
+                      ]
+                  else:
+                      REQUEST_FILE.write_text(json.dumps(body, indent=2))
+                      output = ""
+                      for item in body.get("input", []):
+                          if isinstance(item, dict) and item.get("type") == "function_call_output":
+                              if item.get("call_id") == CALL_ID:
+                                  output = item.get("output", "")
+                      if not isinstance(output, str):
+                          output = json.dumps(output)
+                      OUTPUT_FILE.write_text(output)
+                      events = [
+                          ev_created("nat64-cli-resp-2"),
+                          {
+                              "type": "response.output_item.done",
+                              "item": {
+                                  "type": "message",
+                                  "role": "assistant",
+                                  "id": "nat64-cli-msg-2",
+                                  "content": [{
+                                      "type": "output_text",
+                                      "text": "The isolated network probe completed.",
+                                  }],
+                              },
+                          },
+                          ev_completed("nat64-cli-resp-2"),
+                      ]
+
+                  self.send_body(200, "text/event-stream", encode_sse(events))
+
+          ThreadingHTTPServer(("127.0.0.1", 43129), Handler).serve_forever()
+          PY
+
+          python3 /tmp/mock_responses_api.py >/tmp/mock-responses-api.log 2>&1 &
+          MOCK_PID=$!
+          trap 'kill "$MOCK_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if curl --silent --fail http://127.0.0.1:43129/healthz >/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+          curl --silent --fail http://127.0.0.1:43129/healthz
+
+          cat >/tmp/nat64-cli-home/config.toml <<'TOML'
+          model = "gpt-5.5"
+          default_permissions = "workspace"
+          approval_policy = "never"
+
+          [features.network_proxy]
+          enabled = true
+
+          [permissions.workspace.network]
+          enabled = true
+          mode = "full"
+          allow_local_binding = false
+
+          [permissions.workspace.network.domains]
+          "127.0.0.1" = "allow"
+          "nat64-lab.test" = "allow"
+          TOML
+
+          CODEX_HOME=/tmp/nat64-cli-home OPENAI_API_KEY=dummy \
+            "$CLI_BIN" exec --skip-git-repo-check \
+            -c 'openai_base_url="http://127.0.0.1:43129/v1"' \
+            -C /tmp/nat64-cli-work \
+            "Fetch the isolated NAT64 test endpoint." \
+            >/tmp/nat64-cli-stdout.txt 2>/tmp/nat64-cli-stderr.txt
+
+          cat /tmp/nat64-cli-stdout.txt
+          cat /tmp/nat64-cli-stderr.txt
+          test -s /tmp/nat64-cli-tool-output.txt
+          grep -F NAT64_PACKET_TRANSLATION_REACHED /tmp/nat64-cli-tool-output.txt
           echo "CODEX_EXEC_MANAGED_NAT64_E2E=PASS" >> "$GITHUB_STEP_SUMMARY"
