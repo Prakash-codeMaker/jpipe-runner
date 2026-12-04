@@ -323,6 +323,87 @@ jobs:
           p.write_text(s[:i] + "\n" + test + s[i:])
           PY
 
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("core/tests/suite/cli_stream.rs")
+          s = p.read_text()
+          test = r'''
+          #[cfg_attr(windows, ignore = "local NAT64 proof requires Linux TUN routing")]
+          #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+          async fn codex_exec_cli_uses_managed_network_proxy_for_nat64_private_target() {
+              skip_if_no_network!();
+
+              let server = responses::start_sse_server().await;
+              let call_id = "nat64-cli-exec-call";
+              let command = serde_json::json!({
+                  "cmd": "set -eu; proxy=\\"\${HTTP_PROXY:-\${http_proxy:-}}\\"; test -n \\"$proxy\\"; curl --fail --silent --show-error --proxy \\"$proxy\\" --noproxy '' --connect-timeout 5 --max-time 10 http://nat64-lab.test:18080/"
+              });
+              let response_mock = responses::mount_sse_sequence(
+                  &server,
+                  vec![
+                      responses::sse(vec![
+                          responses::ev_response_created("nat64-cli-resp-1"),
+                          responses::ev_function_call(call_id, "exec_command", &command.to_string()),
+                          responses::ev_completed("nat64-cli-resp-1"),
+                      ]),
+                      responses::sse(vec![
+                          responses::ev_response_created("nat64-cli-resp-2"),
+                          responses::ev_assistant_message("nat64-cli-msg-2", "The private-network probe completed."),
+                          responses::ev_completed("nat64-cli-resp-2"),
+                      ]),
+                  ],
+              ).await;
+
+              let home = TempDir::new().unwrap();
+              let config = r#"
+          default_permissions = "workspace"
+          approval_policy = "never"
+
+          [features.network_proxy]
+          enabled = true
+
+          [permissions.workspace.network]
+          enabled = true
+          mode = "full"
+          allow_local_binding = false
+
+          [permissions.workspace.network.domains]
+          "nat64-lab.test" = "allow"
+          "#;
+              std::fs::write(home.path().join("config.toml"), config).unwrap();
+
+              let cwd = TempDir::new().unwrap();
+              let bin = codex_utils_cargo_bin::cargo_bin("codex").unwrap();
+              let mut cmd = Command::new(bin);
+              cmd.arg("exec")
+                  .arg("--skip-git-repo-check")
+                  .arg("-c")
+                  .arg(format!("openai_base_url=\\"{}/v1\\"", server.uri()))
+                  .current_dir(cwd.path())
+                  .arg("Fetch the isolated NAT64 test endpoint.");
+              cmd.env("CODEX_HOME", home.path())
+                  .env("OPENAI_API_KEY", "dummy");
+
+              let output = run_cli_command(&mut cmd).unwrap();
+              assert!(
+                  output.status.success(),
+                  "codex exec failed; stdout={} stderr={}",
+                  String::from_utf8_lossy(&output.stdout),
+                  String::from_utf8_lossy(&output.stderr)
+              );
+
+              let tool_output = response_mock
+                  .function_call_output_text(call_id)
+                  .expect("Codex should send the exec_command result to the mock model");
+              assert!(
+                  tool_output.contains("NAT64_PACKET_TRANSLATION_REACHED"),
+                  "CLI-launched command did not reach the private IPv4 backend through the managed proxy: {tool_output}"
+              );
+          }
+          '''
+          p.write_text(s + "\\n" + test)
+          PY
+
       - name: Run complete codex-network-proxy unit suite
         shell: bash
         run: |
@@ -358,3 +439,32 @@ jobs:
           "$BIN" --version
           "$BIN" exec --help >/tmp/codex-exec-help.txt
           echo "CODEX_CLI_BINARY=PASS; codex exec help parsed. Authenticated model execution deliberately not attempted without an authorized credential." >> "$GITHUB_STEP_SUMMARY"
+
+
+      - name: Run full codex exec CLI managed NAT64 integration test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          source "$HOME/.cargo/env"
+          cd /tmp/codex/codex-rs
+          sudo ip address replace 10.230.0.7/32 dev lo
+          sudo ip -6 route replace 64:ff9b:1::/48 dev nat64 src 2001:db8::2
+          sudo ip route replace 192.0.2.16/28 dev nat64
+          sudo sysctl -w net.ipv4.ip_forward=1
+          sudo sysctl -w net.ipv6.conf.all.forwarding=1
+          if ! pgrep -x tayga >/dev/null 2>&1; then
+            sudo nohup /tmp/tayga-src/tayga -c /tmp/tayga.conf -d >/tmp/tayga-cli.log 2>&1 </dev/null &
+          fi
+          if ! sudo ss -ltn | grep -q ':18080'; then
+            nohup python3 /tmp/private_backend.py >/tmp/private-backend-cli.log 2>&1 </dev/null &
+          fi
+          sleep 2
+          curl -g -6 --interface 2001:db8::2 --noproxy '*' --connect-timeout 3 --max-time 8 \
+            "http://[64:ff9b:1:ae6:0:700::]:18080/" | grep -F NAT64_PACKET_TRANSLATION_REACHED
+          CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2 \
+            cargo build -p codex-cli --bin codex
+          CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2 \
+            cargo test -p codex-core --test all \
+            suite::cli_stream::codex_exec_cli_uses_managed_network_proxy_for_nat64_private_target \
+            -- --exact --nocapture
+          echo "CODEX_EXEC_MANAGED_NAT64_E2E=PASS" >> "$GITHUB_STEP_SUMMARY"
