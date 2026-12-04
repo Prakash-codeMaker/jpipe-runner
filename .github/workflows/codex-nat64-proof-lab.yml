@@ -82,7 +82,7 @@ jobs:
               sudo ip -6 address replace 2001:db8::1/128 dev nat64
             sudo ip -6 address replace 2001:db8::2/128 dev lo
               sudo ip route replace 192.0.2.16/28 dev nat64
-              sudo ip -6 route replace 64:ff9b:1::/48 dev nat64
+              sudo ip -6 route replace 64:ff9b:1::/48 dev nat64 src 2001:db8::2
               sudo sysctl -w net.ipv4.ip_forward=1
               sudo sysctl -w net.ipv6.conf.all.forwarding=1
               sudo "$TAYGA_BIN" -c /tmp/tayga.conf -d >/tmp/tayga.log 2>&1 &
@@ -330,7 +330,7 @@ jobs:
           source "$HOME/.cargo/env"
           cd /tmp/codex/codex-rs
           sudo ip address replace 10.230.0.7/32 dev lo
-          sudo ip -6 route replace 64:ff9b:1::/48 dev nat64
+          sudo ip -6 route replace 64:ff9b:1::/48 dev nat64 src 2001:db8::2
           sudo ip route replace 192.0.2.16/28 dev nat64
           sudo sysctl -w net.ipv4.ip_forward=1
           sudo sysctl -w net.ipv6.conf.all.forwarding=1
