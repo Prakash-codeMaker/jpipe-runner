@@ -446,7 +446,9 @@ jobs:
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zstd bubblewrap
+          command -v bwrap
+          bwrap --version
           sudo ip address replace 10.230.0.7/32 dev lo
           sudo ip -6 route replace 64:ff9b:1::/48 dev nat64 src 2001:db8::2
           sudo ip route replace 192.0.2.16/28 dev nat64
@@ -463,7 +465,7 @@ jobs:
             "http://[64:ff9b:1:ae6:0:700::]:18080/" | grep -F NAT64_PACKET_TRANSLATION_REACHED
 
           CLI_BIN="$(find /tmp/codex-cli -maxdepth 3 -type f -name 'codex-x86_64-unknown-linux-musl' | head -1)"
-          test -n "$CLI_BIN"
+          mkdir -p /home/runner/.codex-nat64 /tmp/nat64-cli-work
           chmod +x "$CLI_BIN"
           mkdir -p /tmp/nat64-cli-home /tmp/nat64-cli-work
 
